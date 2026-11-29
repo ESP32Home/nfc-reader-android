@@ -20,11 +20,11 @@ For reader testing, the phone hosts and powers the reader over USB. On Android 1
 
 ## Scan and assign a sound
 
-Open NFC Reader and connect the C3 running the esp32c3_phone profile with a USB data cable. Grant USB access if prompted. Wait for the connected status, then present a Jewel tag. The screen shows its UID and whether it is present or removed. Tap **Assign sound** and choose **Use reader chime** or **Choose audio file**. Remove and present the tag again to play it. The assignment persists across app restarts.
+Open NFC Reader and connect the C3 running the esp32c3_phone profile with a USB data cable. Grant USB access if prompted. Wait for the connected status, then present a Jewel tag. The screen shows its UID and whether it is present or removed. Tap **Assign sound** or **Change sound** and select a clip directly. Remove and re-tap the tag to play it. Assignments persist across app restarts.
 
-### Test sounds on the phone
+### Sound folder
 
-The [starter sound folder](samples/NFC-Reader/) contains five original synthesized WAV clips, each 2–3 seconds long. Keep the files together under **Internal storage → Music → NFC-Reader**. After scanning a tag, tap **Assign sound** (or **Change sound**) → **Choose audio file**. In the picker, open the phone's internal storage from the side menu, browse to that folder, and select a clip. Lift and re-tap the tag to hear it. To expand the collection, copy more audio files into the same folder and assign them by scanning their tags. If a file is moved or deleted, use **Change sound** to select its replacement.
+The first time the assignment menu opens, the app copies the five [starter sounds](samples/NFC-Reader/) into **Internal storage ? Android ? media ? io.github.esp32home.nfcreader ? NFC-Reader**. Drop more audio files directly into this folder using USB file transfer or a file manager. Reopen the menu to see the updated list. To use a file elsewhere, including the original copies in **Music ? NFC-Reader**, tap **Choose audio file?**. Keep assigned files in place or reassign the tag after moving them.
 
 ## Development
 

@@ -27,7 +27,7 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     private lateinit var usb: ReaderUsb
     private lateinit var sounds: TagSounds
-    private var connection by mutableStateOf("Looking for reader…")
+    private var connection by mutableStateOf("Looking for readerâ€¦")
     private var current by mutableStateOf<TagEvent?>(null)
     private var lastUid by mutableStateOf<String?>(null)
     private var soundName by mutableStateOf<String?>(null)
@@ -52,10 +52,10 @@ class MainActivity : ComponentActivity() {
             NFCReaderTheme {
                 ReaderScreen(connection, current, lastUid, soundName, message,
                     onRetry = { usb.retry() },
-                    onChime = { uid ->
-                            sounds.assign(uid, TagSounds.CHIME, "Reader chime")
-                            if (lastUid == uid) soundName = sounds.label(uid)
-                            message = "Chime assigned to $uid."
+                    onSelect = { uid, value, name ->
+                        sounds.assign(uid, value, name)
+                        if (lastUid == uid) soundName = name
+                        message = "$name assigned to $uid."
                     },
                     onFile = { uid ->
                         pickerUid = uid
@@ -130,9 +130,9 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun ReaderScreen(
+internal fun ReaderScreen(
     connection: String, tag: TagEvent?, lastUid: String?, sound: String?, message: String,
-    onRetry: () -> Unit, onChime: (String) -> Unit, onFile: (String) -> Unit
+    onRetry: () -> Unit, onSelect: (String, String, String) -> Unit, onFile: (String) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     var editUid by rememberSaveable { mutableStateOf<String?>(null) }
@@ -177,13 +177,33 @@ private fun ReaderScreen(
         }
     }
     editUid?.let { selectedUid ->
+        val context = androidx.compose.ui.platform.LocalContext.current
+        var clips by remember { mutableStateOf(emptyList<FolderSound>()) }
+        var folderError by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(selectedUid) {
+            try {
+                clips = withContext(Dispatchers.IO) { SoundFolder.list(context) }
+            } catch (e: java.io.IOException) {
+                folderError = e.localizedMessage
+            }
+        }
         AlertDialog(
             onDismissRequest = { editUid = null },
             title = { Text("Sound for $selectedUid") },
             text = {
-                Column(Modifier.fillMaxWidth()) {
-                    TextButton(onClick = { editUid = null; onChime(selectedUid) }) { Text("Use reader chime") }
-                    TextButton(onClick = { editUid = null; onFile(selectedUid) }) { Text("Choose audio file…") }
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    for (clip in clips) {
+                        TextButton(onClick = {
+                            editUid = null
+                            onSelect(selectedUid, clip.uri.toString(), clip.name)
+                        }) { Text(clip.name) }
+                    }
+                    folderError?.let { Text(it) }
+                    TextButton(onClick = {
+                        editUid = null
+                        onSelect(selectedUid, TagSounds.CHIME, "Reader chime")
+                    }) { Text("Use reader chime") }
+                    TextButton(onClick = { editUid = null; onFile(selectedUid) }) { Text("Choose audio fileâ€¦") }
                 }
             },
             confirmButton = { TextButton(onClick = { editUid = null }) { Text("Cancel") } }

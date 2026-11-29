@@ -27,7 +27,7 @@ internal class TagSounds(context: Context, private val onError: (String) -> Unit
     fun assign(uid: String, value: String, name: String) {
         val old = source(uid)
         prefs.edit().putString("source:$uid", value).putString("label:$uid", name).apply()
-        if (old != null && old != CHIME && old != value &&
+        if (old != null && Uri.parse(old).scheme == "content" && old != value &&
             prefs.all.none { it.key.startsWith("source:") && it.value == old }) {
             runCatching {
                 app.contentResolver.releasePersistableUriPermission(Uri.parse(old), Intent.FLAG_GRANT_READ_URI_PERMISSION)
