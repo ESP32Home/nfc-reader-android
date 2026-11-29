@@ -24,7 +24,7 @@ Open NFC Reader and connect the C3 running the esp32c3_phone profile with a USB 
 
 ### Sound folder
 
-The first time the assignment menu opens, the app copies the five [starter sounds](samples/NFC-Reader/) into **Internal storage ? Android ? media ? io.github.esp32home.nfcreader ? NFC-Reader**. Drop more audio files directly into this folder using USB file transfer or a file manager. Reopen the menu to see the updated list. To use a file elsewhere, including the original copies in **Music ? NFC-Reader**, tap **Choose audio file?**. Keep assigned files in place or reassign the tag after moving them.
+The first time the assignment menu opens, the app copies the five [starter sounds](samples/NFC-Reader/) into **Internal storage / Android / media / io.github.esp32home.nfcreader / NFC-Reader**. Drop more audio files directly into this folder using USB file transfer or a file manager. Reopen the menu to see the updated list. To use a file elsewhere, including the original copies in **Music / NFC-Reader**, tap **Choose audio file…**. Keep assigned files in place or reassign the tag after moving them.
 
 ## Development
 

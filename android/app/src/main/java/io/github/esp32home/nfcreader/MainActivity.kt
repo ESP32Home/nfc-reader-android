@@ -136,6 +136,18 @@ internal fun ReaderScreen(
 ) {
     val colors = MaterialTheme.colorScheme
     var editUid by rememberSaveable { mutableStateOf<String?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var clips by remember { mutableStateOf(emptyList<FolderSound>()) }
+    var folderError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(editUid) {
+        if (editUid == null) return@LaunchedEffect
+        folderError = null
+        try {
+        clips = withContext(Dispatchers.IO) { SoundFolder.list(context) }
+        } catch (e: java.io.IOException) {
+        folderError = e.localizedMessage
+        }
+    }
     Scaffold { insets ->
         Column(
             Modifier.fillMaxSize().padding(insets).verticalScroll(rememberScrollState())
@@ -177,16 +189,6 @@ internal fun ReaderScreen(
         }
     }
     editUid?.let { selectedUid ->
-        val context = androidx.compose.ui.platform.LocalContext.current
-        var clips by remember { mutableStateOf(emptyList<FolderSound>()) }
-        var folderError by remember { mutableStateOf<String?>(null) }
-        LaunchedEffect(selectedUid) {
-            try {
-                clips = withContext(Dispatchers.IO) { SoundFolder.list(context) }
-            } catch (e: java.io.IOException) {
-                folderError = e.localizedMessage
-            }
-        }
         AlertDialog(
             onDismissRequest = { editUid = null },
             title = { Text("Sound for $selectedUid") },
