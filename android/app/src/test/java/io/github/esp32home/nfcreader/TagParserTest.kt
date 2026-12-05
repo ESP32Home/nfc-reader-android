@@ -19,6 +19,15 @@ class TagParserTest {
         }
     }
 
+    @Test fun preservesAllTypeAUidBytesInArrivalsAndRemovals() {
+        val uids = listOf("0012ABCD", "00010203040506", "00010203040506070809")
+        val stream = uids.joinToString("") { "@MANTA/1 TAG $it\r\n@MANTA/1 REMOVED $it\n" }
+        val parser = TagParser()
+        val decoded = stream.toByteArray().flatMap { parser.feed(byteArrayOf(it)) }
+        assertEquals(uids.flatMap { listOf(TagEvent(it, true), TagEvent(it, false)) }, decoded)
+        assertTrue(parser.feed("@MANTA/1 TAG 0001020304\n@MANTA/1 TAG 0001020304050607\n".toByteArray()).isEmpty())
+    }
+
     @Test fun ignoresNoiseAndRecoversAtNextLine() {
         val bad = listOf("boot", "prefix$tag", tag.lowercase(), tag + " ",
             tag.replace("/1", "/2"), tag.dropLast(1), "x".repeat(512) + tag)

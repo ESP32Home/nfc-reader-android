@@ -30,6 +30,6 @@ class TagParser {
     }
 
     private companion object {
-        val frame = Regex("@MANTA/1 (TAG|REMOVED) ([0-9A-F]{8})")
+        val frame = Regex("@MANTA/1 (TAG|REMOVED) ([0-9A-F]{8}(?:[0-9A-F]{6}){0,2})")
     }
 }
