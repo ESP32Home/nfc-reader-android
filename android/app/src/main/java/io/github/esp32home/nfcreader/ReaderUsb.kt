@@ -1,6 +1,5 @@
 package io.github.esp32home.nfcreader
 
-import android.app.Activity
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -18,10 +17,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ReaderUsb(
-    private val activity: Activity,
+    private val context: Context,
     private val onStatus: (String) -> Unit,
     private val onEvent: (TagEvent) -> Unit,
-    private val onReset: () -> Unit
+    private val onConnectionChanged: (Boolean) -> Unit
 ) {
     private companion object {
         // Serialize close/open even across Activity recreation. Each read has a bounded timeout.
@@ -30,10 +29,11 @@ class ReaderUsb(
         const val PRODUCT_ID = 0x1001
     }
 
-    private val usb = activity.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
     private val main = Handler(Looper.getMainLooper())
-    private val permissionAction = activity.packageName + ".USB_PERMISSION." + UUID.randomUUID()
+    private val permissionAction = context.packageName + ".USB_PERMISSION." + UUID.randomUUID()
     private var started = false
+    private val retryOpen = Runnable { retry() }
     private var deviceId: Int? = null
     private var session: AtomicBoolean? = null
     private var waitingForPermission = false
@@ -70,14 +70,15 @@ class ReaderUsb(
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
-        activity.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         retry()
     }
 
     fun stop() {
         if (!started) return
         started = false
-        activity.unregisterReceiver(receiver)
+        main.removeCallbacks(retryOpen)
+        context.unregisterReceiver(receiver)
         reset()
     }
 
@@ -86,12 +87,17 @@ class ReaderUsb(
         session = null
         waitingForPermission = false
         deviceId = null
-        onReset()
+        onConnectionChanged(false)
     }
+
+    private fun readers() =
+        usb.deviceList.values.filter { it.vendorId == VENDOR_ID && it.productId == PRODUCT_ID }
+
+    fun hasAccess(): Boolean = readers().any(usb::hasPermission)
 
     fun retry() {
         if (!started) return
-        val readers = usb.deviceList.values.filter { it.vendorId == VENDOR_ID && it.productId == PRODUCT_ID }
+        val readers = readers()
         val device = readers.find { it.deviceId == deviceId } ?: readers.firstOrNull()
         if (device == null) {
             if (deviceId != null) reset()
@@ -110,9 +116,9 @@ class ReaderUsb(
             waitingForPermission = true
             onStatus("Waiting for USB permission")
             // The immutable intent carries the requested ID. Read the actual grant from UsbManager.
-            val intent = Intent(permissionAction).setPackage(activity.packageName)
+            val intent = Intent(permissionAction).setPackage(context.packageName)
                 .putExtra("readerId", device.deviceId)
-            val result = PendingIntent.getBroadcast(activity, device.deviceId, intent,
+            val result = PendingIntent.getBroadcast(context, device.deviceId, intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             try {
                 usb.requestPermission(device, result)
@@ -136,7 +142,8 @@ class ReaderUsb(
                 main.post {
                     if (session === active) {
                         reset()
-                        onStatus("Reader connection failed. Tap Reconnect. " + (e.localizedMessage ?: ""))
+                        onStatus("USB connection failed. Retrying.")
+                        if (hasAccess()) main.postDelayed(retryOpen, 2_000)
                     }
                 }
             }
@@ -151,7 +158,12 @@ class ReaderUsb(
             port.open(connection)
             port.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
             port.setDTR(true)
-            main.post { if (session === active) onStatus("Connected · ready to scan") }
+            main.post {
+                if (session === active) {
+                    onConnectionChanged(true)
+                    onStatus("USB connected")
+                }
+            }
             val parser = TagParser()
             val buffer = ByteArray(1024)
             while (active.get()) {

@@ -18,13 +18,11 @@ $adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 
 For reader testing, the phone hosts and powers the reader over USB. On Android 11 or newer, pair Studio over Wi-Fi to keep debugging while the reader occupies the port. Otherwise deploy over USB first, then swap the cable. Verify host support by opening the actual reader and receiving a tag. [Wireless debugging](https://developer.android.com/tools/adb) · [USB host](https://developer.android.com/develop/connectivity/usb/host)
 
-## Scan and assign a sound
+## Scan and play a Drive sound
 
-Open NFC Reader and connect the C3 running the esp32c3_phone profile with a USB data cable. Grant USB access if prompted. Wait for the connected status, then present a Jewel tag. The screen shows its UID and whether it is present or removed. Tap **Assign sound** or **Change sound** and select a clip directly. Remove and re-tap the tag to play it. Assignments persist across app restarts.
+Open NFC Reader and connect the Manta over USB, or enable Bluetooth in the app on the `esp32c3_ble` firmware. Assign clips in the Audio Context workbench. In NFC Reader use **Choose Drive playback file** once and select `audio-sounds-app/sync/manta/playback.zip` in Drive. Compare the displayed revision and UTC publication time to the workbench's Tags page.
 
-### Sound folder
-
-The first time the assignment menu opens, the app copies the five [starter sounds](samples/NFC-Reader/) into **Internal storage / Android / media / io.github.esp32home.nfcreader / NFC-Reader**. Drop more audio files directly into this folder using USB file transfer or a file manager. Reopen the menu to see the updated list. To use a file elsewhere, including the original copies in **Music / NFC-Reader**, tap **Choose audio file…**. Keep assigned files in place or reassign the tag after moving them.
+Sync checks while the screen is open and the reader uses the last fully checked revision for offline playback. Lift and re-tap a tag to start its assigned clip.
 
 ### Scanned tags
 

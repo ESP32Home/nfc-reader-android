@@ -1,47 +1,59 @@
 package io.github.esp32home.nfcreader
 
 import android.content.Intent
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.hardware.usb.UsbManager
-import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import io.github.esp32home.nfcreader.ui.theme.NFCReaderTheme
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private lateinit var usb: ReaderUsb
-    private lateinit var sounds: TagSounds
+    private lateinit var playback: PlaybackSync
     private lateinit var history: TagHistory
     private lateinit var tagSync: TagSync
     private var showTags by mutableStateOf(false)
-    private var connection by mutableStateOf("Looking for readerâ€¦")
-    private var current by mutableStateOf<TagEvent?>(null)
-    private var scanSession by mutableStateOf(ScanSession())
     private var lastUid by mutableStateOf<String?>(null)
-    private var soundName by mutableStateOf<String?>(null)
+    private var bluetoothAllowed by mutableStateOf(false)
     private var message by mutableStateOf("")
-    private var pickerUid: String? = null
 
-    private val pickAudio = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val uid = pickerUid
-        pickerUid = null
-        if (uid != null && uri != null) acceptFile(uid, uri)
+    private val requestBluetooth = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        bluetoothAllowed = ReaderBle.hasPermissions(this)
+        if (bluetoothAllowed) startReader(reconnect = true)
+    }
+
+    private val choosePlayback = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) lifecycleScope.launch { playback.connect(uri) }
+    }
+
+    private fun openPlaybackPicker() {
+        choosePlayback.launch(arrayOf("*/*"))
     }
 
     private val exportTags = registerForActivityResult(
@@ -78,38 +90,52 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        pickerUid = savedInstanceState?.getString("pickerUid")
         lastUid = savedInstanceState?.getString("lastUid")
-        if (savedInstanceState != null) {
-            scanSession = ScanSession(
-                savedInstanceState.getInt("sessionArrivals"),
-                savedInstanceState.getStringArrayList("sessionUids").orEmpty().toSet(),
-                savedInstanceState.getString("lastArrival"),
-            )
+        playback = PlaybackSync.get(this)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    playback.refresh()
+                    delay(15_000)
+                }
+            }
         }
-        sounds = TagSounds(this) { message = it }
         history = TagHistory.get(this)
         tagSync = TagSync.get(this)
         showTags = savedInstanceState?.getBoolean("showTags") ?: false
-        soundName = lastUid?.let(sounds::label)
-        usb = ReaderUsb(this, { connection = it }, ::onTagEvent, { current = null })
+        bluetoothAllowed = ReaderBle.hasPermissions(this)
         setContent {
             NFCReaderTheme {
                 val register by history.state.collectAsState()
-                ReaderScreen(connection, current, lastUid, soundName, message,
-                    onRetry = { usb.retry() },
-                    onSelect = { uid, value, name ->
-                        sounds.assign(uid, value, name)
-                        if (lastUid == uid) soundName = name
-                        message = "$name assigned to $uid."
-                    },
-                    onFile = { uid ->
-                        pickerUid = uid
-                        pickAudio.launch(arrayOf("audio/*"))
+                val reader by ReaderService.state.collectAsState()
+                val playbackState by playback.state.collectAsState()
+                LaunchedEffect(reader.current, reader.session.lastArrival) {
+                    val uid = reader.current?.uid ?: reader.session.lastArrival
+                    if (uid != null) lastUid = uid
+                }
+                LaunchedEffect(reader.session.arrivals) {
+                    if (reader.session.arrivals > 0) message = ""
+                }
+                val uid = reader.current?.takeIf { it.present }?.uid ?: reader.session.lastArrival
+                    ?: reader.current?.uid ?: lastUid
+                ReaderScreen(reader.connection, reader.current, uid,
+                    uid?.let { playbackState.active?.tagLabel(it) },
+                    message.ifEmpty { reader.playbackError },
+                    track = reader.track,
+                    assigned = uid?.let { playbackState.active?.clip(it) } != null,
+                    onRetry = { startReader(reconnect = true) },
+                    playbackPanel = {
+                        PlaybackPanel(playbackState, ::openPlaybackPicker, playback::refresh)
                     },
                     onTags = { showTags = true },
                     knownTagCount = register.tags.size.takeUnless { register.loading },
-                    scanSession = scanSession)
+                    scanSession = reader.session,
+                    onEnableBluetooth = if (bluetoothAllowed) null else {
+                        { requestBluetooth.launch(ReaderBle.permissions) }
+                    },
+                    onStopReader = if (reader.running) {
+                        { stopService(Intent(this, ReaderService::class.java)) }
+                    } else null)
                 if (showTags) {
                     val syncState by tagSync.state.collectAsState()
                     TagRegister(
@@ -128,7 +154,7 @@ class MainActivity : ComponentActivity() {
                         onSync = { tagSync.enqueue() },
                         onDisconnect = { lifecycleScope.launch { tagSync.disconnect() } },
                         state = register,
-                        soundLabel = sounds::label,
+                        soundLabel = { playbackState.active?.clip(it)?.label },
                         onExport = {
                             lifecycleScope.launch {
                                 val name = try {
@@ -150,99 +176,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun onTagEvent(event: TagEvent) {
-        if (!event.appliesTo(current)) return
-        current = event
-        lastUid = event.uid
-        soundName = sounds.label(event.uid)
-        if (event.present) {
-            message = ""
-            scanSession = scanSession.update(event)
-            history.record(event.uid)
-            sounds.play(event.uid)
-        }
-    }
-
-    private fun acceptFile(uid: String, uri: Uri) {
-        try {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: SecurityException) {
-            message = "This file provider could not grant lasting access. Choose a local audio file."
-            return
-        }
-        // Save the selection before loading its optional provider display name.
-        sounds.assign(uid, uri.toString(), "Audio file")
-        if (uid == lastUid) soundName = sounds.label(uid)
-        message = "Audio assigned to $uid."
-        lifecycleScope.launch {
-            val name = withContext(Dispatchers.IO) {
-                runCatching {
-                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                }.getOrNull()
-            }
-            if (name != null && sounds.source(uid) == uri.toString()) {
-                sounds.assign(uid, uri.toString(), name)
-                if (uid == lastUid) soundName = name
-            }
-        }
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) usb.retry()
+        if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) startReader(reconnect = true)
     }
 
-    override fun onStart() {
-        super.onStart()
-        usb.start()
+    override fun onResume() {
+        super.onResume()
+        bluetoothAllowed = ReaderBle.hasPermissions(this)
+        startReader()
         tagSync.enqueue()
     }
 
-    override fun onStop() {
-        usb.stop()
-        super.onStop()
+    private fun startReader(reconnect: Boolean = false) {
+        val intent = Intent(this, ReaderService::class.java)
+        if (reconnect) intent.action = ReaderService.RECONNECT
+        startService(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("pickerUid", pickerUid)
         outState.putString("lastUid", lastUid)
         outState.putBoolean("showTags", showTags)
-        outState.putInt("sessionArrivals", scanSession.arrivals)
-        outState.putStringArrayList("sessionUids", ArrayList(scanSession.uids))
-        outState.putString("lastArrival", scanSession.lastArrival)
         super.onSaveInstanceState(outState)
     }
 
-    override fun onDestroy() {
-        sounds.close()
-        super.onDestroy()
-    }
+
 }
 
 @Composable
 internal fun ReaderScreen(
-    connection: String, tag: TagEvent?, lastUid: String?, sound: String?, message: String,
-    onRetry: () -> Unit, onSelect: (String, String, String) -> Unit, onFile: (String) -> Unit,
+    connection: String, tag: TagEvent?, lastUid: String?, tagName: String?, message: String,
+    onRetry: () -> Unit,
+    track: TrackPlayback? = null,
+    assigned: Boolean = false,
+    playbackPanel: (@Composable () -> Unit)? = null,
     onTags: (() -> Unit)? = null,
     knownTagCount: Int? = null,
     scanSession: ScanSession? = null,
+    onEnableBluetooth: (() -> Unit)? = null,
+    onStopReader: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    var editUid by rememberSaveable { mutableStateOf<String?>(null) }
-    val context = androidx.compose.ui.platform.LocalContext.current
-    var clips by remember { mutableStateOf(emptyList<FolderSound>()) }
-    var folderError by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(editUid) {
-        if (editUid == null) return@LaunchedEffect
-        folderError = null
-        try {
-        clips = withContext(Dispatchers.IO) { SoundFolder.list(context) }
-        } catch (e: java.io.IOException) {
-        folderError = e.localizedMessage
-        }
-    }
     Scaffold { insets ->
         Column(
             Modifier.fillMaxSize().padding(insets).verticalScroll(rememberScrollState())
@@ -258,28 +233,34 @@ internal fun ReaderScreen(
                 Text(connection, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
                 TextButton(onClick = onRetry) { Text("Reconnect") }
             }
+            if (onEnableBluetooth != null || onStopReader != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (onEnableBluetooth != null) {
+                        TextButton(onClick = onEnableBluetooth) { Text("Enable Bluetooth") }
+                    }
+                    if (onStopReader != null) TextButton(onClick = onStopReader) { Text("Stop reader") }
+                }
+            }
             Surface(
                 color = if (tag?.present == true) colors.primaryContainer else colors.surfaceVariant,
                 shape = MaterialTheme.shapes.extraLarge,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(when (tag?.present) {
-                        true -> "Tag present"
-                        false -> "Tag removed"
-                        null -> "Waiting for a tag"
-                    }, style = MaterialTheme.typography.titleMedium)
-                    val lastScan = scanSession?.lastArrival
-                    val displayedUid = tag?.takeIf { it.present }?.uid ?: lastScan ?: tag?.uid
-                    if (displayedUid != null) {
-                        Text(if (tag?.present == true || lastScan == null) "Tag UID" else "Last scan",
-                            style = MaterialTheme.typography.labelMedium)
-                        Text(displayedUid, fontFamily = FontFamily.Monospace,
-                            style = if (displayedUid.length > 8) MaterialTheme.typography.bodyLarge
-                                else MaterialTheme.typography.headlineSmall)
+                    Text(when {
+                        tag?.present == true -> "Tag detected"
+                        lastUid != null -> "Last scan"
+                        else -> "Waiting for a tag"
+                    }, style = MaterialTheme.typography.labelLarge)
+                    if (lastUid != null) {
+                        Text(tagName ?: "Unnamed tag", style = MaterialTheme.typography.headlineSmall)
+                        Text(lastUid, fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodyMedium)
+                        if (!assigned) Text("No track assigned", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
+            if (track != null) TrackCard(track)
             if (scanSession != null) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ScanMetric("Known tags", knownTagCount?.toString() ?: "…", Modifier.weight(1f))
@@ -287,41 +268,86 @@ internal fun ReaderScreen(
                     ScanMetric("Session tags", scanSession.uids.size.toString(), Modifier.weight(1f))
                 }
             }
-            if (lastUid != null) {
-                Text(if (tag == null) "Sound for $lastUid" else "Assigned sound",
-                    style = MaterialTheme.typography.titleMedium)
-                Text(sound ?: "No sound assigned", style = MaterialTheme.typography.bodyLarge)
-                Button(onClick = { editUid = lastUid }) {
-                    Text(if (sound == null) "Assign sound" else "Change sound")
-                }
-            }
+            playbackPanel?.invoke()
             if (message.isNotEmpty()) Text(message, color = colors.onSurfaceVariant)
         }
     }
-    editUid?.let { selectedUid ->
-        AlertDialog(
-            onDismissRequest = { editUid = null },
-            title = { Text("Sound for $selectedUid") },
-            text = {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                    for (clip in clips) {
-                        TextButton(onClick = {
-                            editUid = null
-                            onSelect(selectedUid, clip.uri.toString(), clip.name)
-                        }) { Text(clip.name) }
-                    }
-                    folderError?.let { Text(it) }
-                    TextButton(onClick = {
-                        editUid = null
-                        onSelect(selectedUid, TagSounds.CHIME, "Reader chime")
-                    }) { Text("Use reader chime") }
-                    TextButton(onClick = { editUid = null; onFile(selectedUid) }) { Text("Choose audio fileâ€¦") }
-                }
-            },
-            confirmButton = { TextButton(onClick = { editUid = null }) { Text("Cancel") } }
-        )
+}
+
+@Composable
+private fun TrackCard(track: TrackPlayback) {
+    val heading = when (track.phase) {
+        TrackPhase.STARTING -> "Starting playback"
+        TrackPhase.PLAYING -> "Now playing"
+        TrackPhase.FINISHED -> "Last played"
+        TrackPhase.FAILED -> "Playback failed"
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Row(
+            Modifier.padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            key(track.source) { TrackArtwork(track.source) }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(heading, style = MaterialTheme.typography.labelLarge)
+                Text(track.source.title, style = MaterialTheme.typography.titleLarge)
+            }
+        }
     }
 }
+
+@Composable
+private fun TrackArtwork(source: PlaybackSource) {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = source) {
+        value = withContext(Dispatchers.IO) {
+            source.artwork?.let { file ->
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.path, options)
+                while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize.coerceAtLeast(1) > 512) {
+                    options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
+                }
+                options.inJustDecodeBounds = false
+                BitmapFactory.decodeFile(file.path, options)
+            } ?: runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(source.audio.path)
+                    retriever.embeddedPicture?.let { bytes ->
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        val sample = Integer.highestOneBit((maxOf(bounds.outWidth, bounds.outHeight) / 256).coerceAtLeast(1))
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                        })
+                    }
+                } finally {
+                    retriever.release()
+                }
+            }.getOrNull()
+        }
+    }
+    Surface(
+        modifier = Modifier.size(82.dp),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        val artwork = bitmap
+        if (artwork != null) {
+            Image(artwork.asImageBitmap(), contentDescription = "Artwork for " + source.title,
+                modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            Box(contentAlignment = Alignment.Center) {
+                Text("♪", style = MaterialTheme.typography.headlineMedium)
+            }
+        }
+    }
+}
+
 
 @Composable
 private fun ScanMetric(label: String, value: String, modifier: Modifier) {
@@ -330,3 +356,72 @@ private fun ScanMetric(label: String, value: String, modifier: Modifier) {
         Text(label, style = MaterialTheme.typography.labelMedium)
     }
 }
+
+@Composable
+internal fun PlaybackPanel(state: PlaybackSync.State, onChoose: () -> Unit, onSync: suspend () -> Unit) {
+    var details by rememberSaveable { mutableStateOf(false) }
+    var manualSync by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val active = state.active
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Drive playback", style = MaterialTheme.typography.titleMedium)
+        if (active == null) {
+            Text("No Drive revision applied")
+        } else {
+            Text(active.hash.take(8).uppercase(), fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.titleMedium)
+            Text("Published " + playbackTime(active.publishedAt), style = MaterialTheme.typography.bodySmall)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (state.connected) {
+                TextButton(onClick = {
+                    manualSync = true
+                    scope.launch {
+                        try { onSync() } finally { manualSync = false }
+                    }
+                }, enabled = !manualSync) { Text("Sync playback now") }
+                TextButton(onClick = { details = true }) { Text("Details") }
+                if (manualSync) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                TextButton(onClick = onChoose) { Text("Choose Drive playback file") }
+            }
+        }
+        if (state.message.isNotEmpty()) Text(state.message, color = MaterialTheme.colorScheme.error)
+    }
+    if (details) {
+        AlertDialog(
+            onDismissRequest = { details = false },
+            title = { Text("Playback revision") },
+            text = {
+                SelectionContainer {
+                    Column(Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        state.lastCheck?.let { Text("Last checked " + playbackTime(it)) }
+                        if (active != null) {
+                            Text("Published " + playbackTime(active.publishedAt))
+                            Text("Revision")
+                            Text(active.hash, fontFamily = FontFamily.Monospace)
+                            Text("Tag assignments")
+                            Text(active.assignmentHash, fontFamily = FontFamily.Monospace)
+                            for (clip in active.clips.values) {
+                                Text(clip.label)
+                                Text(clip.audio.hash, fontFamily = FontFamily.Monospace)
+                                clip.artwork?.let {
+                                    Text("Artwork")
+                                    Text(it.hash, fontFamily = FontFamily.Monospace)
+                                }
+                            }
+                        } else {
+                            Text("No Drive revision applied")
+                        }
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = { details = false; onChoose() }) { Text("Change file") } },
+            confirmButton = { TextButton(onClick = { details = false }) { Text("Close") } },
+        )
+    }
+}
+
+private fun playbackTime(instant: java.time.Instant): String =
+    instant.toString().substringBefore('.').removeSuffix("Z").replace('T', ' ') + " UTC"
