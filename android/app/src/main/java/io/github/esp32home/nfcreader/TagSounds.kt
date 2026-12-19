@@ -45,7 +45,7 @@ internal class TagSounds(
                 player = null
                 report(if (failed) TrackPhase.FAILED else TrackPhase.FINISHED)
                 if (failed) main.post {
-                    if (generation.get() == request) onError("Could not play the sound for $uid. Check the Drive playback revision.")
+                    if (generation.get() == request) onError("Could not play the sound for $uid. Check the library playback revision.")
                 }
             }
             try {

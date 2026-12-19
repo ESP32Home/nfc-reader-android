@@ -5,15 +5,17 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="file" path="media-library/" />
+        <exclude domain="file" path="playback-state/" />
+        <exclude domain="file" path="drive-playback/" />
+        <exclude domain="sharedpref" path="library_sync.xml" />
+        <exclude domain="sharedpref" path="library_observations.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="file" path="media-library/" />
+        <exclude domain="file" path="playback-state/" />
+        <exclude domain="file" path="drive-playback/" />
+        <exclude domain="sharedpref" path="library_sync.xml" />
+        <exclude domain="sharedpref" path="library_observations.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

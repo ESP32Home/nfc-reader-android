@@ -115,12 +115,20 @@ internal class TagHistory private constructor(private val app: Context) {
         }
     }
 
-    suspend fun exportName(): String = withContext(worker) { "seen-${database.installationId()}.json" }
+    fun exportName(): String {
+        val phone = LibrarySettings.read(app)?.phone ?: "phone"
+        return "export-${phone}-${System.currentTimeMillis()}.json"
+    }
 
-    suspend fun snapshotText(): String = withContext(worker) { database.snapshot().toString(2) + "\n" }
+    suspend fun snapshotText(phone: String): String = withContext(worker) { snapshot(phone).toString() }
+
+    private fun snapshot(phone: String): JSONObject = database.snapshot().apply {
+        remove("installation_id")
+        put("phone", phone)
+    }
 
     suspend fun exportTo(uri: Uri) = withContext(worker) {
-        val json = database.snapshot().toString(2) + "\n"
+        val json = snapshot(LibrarySettings.read(app)?.phone ?: "phone").toString(2) + "\n"
         val output = app.contentResolver.openOutputStream(uri, "wt")
             ?: throw IOException("The selected destination could not be opened.")
         output.bufferedWriter(Charsets.UTF_8).use { it.write(json) }

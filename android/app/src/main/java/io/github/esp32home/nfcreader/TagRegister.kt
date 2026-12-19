@@ -24,7 +24,6 @@ internal fun TagRegister(
     syncState: TagSync.State,
     onConnect: () -> Unit,
     onSync: () -> Unit,
-    onDisconnect: () -> Unit,
     soundLabel: (String) -> String?,
     onExport: () -> Unit,
     onRetry: () -> Unit,
@@ -44,12 +43,11 @@ internal fun TagRegister(
                 if (syncState.connected) {
                     Row {
                         TextButton(onClick = onSync) { Text("Sync now") }
-                        TextButton(onClick = onConnect) { Text("Change file") }
-                        TextButton(onClick = onDisconnect) { Text("Disconnect") }
+                        TextButton(onClick = onConnect) { Text("Sync settings") }
                     }
                 } else {
                     TextButton(onClick = onConnect, enabled = !state.loading && state.error == null) {
-                        Text("Connect Drive file")
+                        Text("Set up sync")
                     }
                 }
                 if (state.error != null) {

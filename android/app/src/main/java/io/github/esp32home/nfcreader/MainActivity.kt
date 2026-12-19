@@ -48,14 +48,6 @@ class MainActivity : ComponentActivity() {
         if (bluetoothAllowed) startReader(reconnect = true)
     }
 
-    private val choosePlayback = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) lifecycleScope.launch { playback.connect(uri) }
-    }
-
-    private fun openPlaybackPicker() {
-        choosePlayback.launch(arrayOf("*/*"))
-    }
-
     private val exportTags = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -69,20 +61,6 @@ class MainActivity : ComponentActivity() {
                 message = "Could not write to the selected destination."
             } catch (_: android.database.sqlite.SQLiteException) {
                 message = "Could not read the tag register."
-            }
-        }
-    }
-
-    private val connectDrive = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null) lifecycleScope.launch {
-            try {
-                tagSync.connect(uri)
-            } catch (error: Exception) {
-                if (error is kotlinx.coroutines.CancellationException) throw error
-                message = "Could not connect the sync file. Choose a writable Drive destination."
-                showTags = false
             }
         }
     }
@@ -109,6 +87,7 @@ class MainActivity : ComponentActivity() {
                 val register by history.state.collectAsState()
                 val reader by ReaderService.state.collectAsState()
                 val playbackState by playback.state.collectAsState()
+                var showLibrarySettings by rememberSaveable { mutableStateOf(false) }
                 LaunchedEffect(reader.current, reader.session.lastArrival) {
                     val uid = reader.current?.uid ?: reader.session.lastArrival
                     if (uid != null) lastUid = uid
@@ -125,7 +104,7 @@ class MainActivity : ComponentActivity() {
                     assigned = uid?.let { playbackState.active?.clip(it) } != null,
                     onRetry = { startReader(reconnect = true) },
                     playbackPanel = {
-                        PlaybackPanel(playbackState, ::openPlaybackPicker, playback::refresh)
+                        PlaybackPanel(playbackState, { showLibrarySettings = true }, playback::refresh)
                     },
                     onTags = { showTags = true },
                     knownTagCount = register.tags.size.takeUnless { register.loading },
@@ -141,35 +120,30 @@ class MainActivity : ComponentActivity() {
                     TagRegister(
                         syncState = syncState,
                         onConnect = {
-                            lifecycleScope.launch {
-                                try {
-                                    val name = history.exportName().removeSuffix(".json") + "-auto.json"
-                                    connectDrive.launch(name)
-                                } catch (_: android.database.sqlite.SQLiteException) {
-                                    message = "Could not read the tag register."
-                                    showTags = false
-                                }
-                            }
+                            showTags = false
+                            showLibrarySettings = true
                         },
                         onSync = { tagSync.enqueue() },
-                        onDisconnect = { lifecycleScope.launch { tagSync.disconnect() } },
                         state = register,
                         soundLabel = { playbackState.active?.clip(it)?.label },
                         onExport = {
-                            lifecycleScope.launch {
-                                val name = try {
-                                    history.exportName()
-                                } catch (_: android.database.sqlite.SQLiteException) {
-                                    message = "Could not read the tag register."
-                                    showTags = false
-                                    return@launch
-                                }
-                                showTags = false
-                                exportTags.launch(name)
-                            }
+                            showTags = false
+                            exportTags.launch(history.exportName())
                         },
                         onRetry = { history.refresh() },
                         onClose = { showTags = false },
+                    )
+                }
+                if (showLibrarySettings) {
+                    LibrarySettingsDialog(
+                        initial = LibrarySettings.read(this),
+                        onClose = { showLibrarySettings = false },
+                        onSave = {
+                            it.save(this)
+                            showLibrarySettings = false
+                            tagSync.enqueue()
+                            lifecycleScope.launch { playback.refresh() }
+                        },
                     )
                 }
             }
@@ -364,9 +338,9 @@ internal fun PlaybackPanel(state: PlaybackSync.State, onChoose: () -> Unit, onSy
     val scope = rememberCoroutineScope()
     val active = state.active
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Drive playback", style = MaterialTheme.typography.titleMedium)
+        Text("Library playback", style = MaterialTheme.typography.titleMedium)
         if (active == null) {
-            Text("No Drive revision applied")
+            Text("No playback revision applied")
         } else {
             Text(active.hash.take(8).uppercase(), fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.titleMedium)
@@ -383,7 +357,7 @@ internal fun PlaybackPanel(state: PlaybackSync.State, onChoose: () -> Unit, onSy
                 TextButton(onClick = { details = true }) { Text("Details") }
                 if (manualSync) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
             } else {
-                TextButton(onClick = onChoose) { Text("Choose Drive playback file") }
+                TextButton(onClick = onChoose) { Text("Set up sync") }
             }
         }
         if (state.message.isNotEmpty()) Text(state.message, color = MaterialTheme.colorScheme.error)
@@ -412,15 +386,44 @@ internal fun PlaybackPanel(state: PlaybackSync.State, onChoose: () -> Unit, onSy
                                 }
                             }
                         } else {
-                            Text("No Drive revision applied")
+                            Text("No playback revision applied")
                         }
                     }
                 }
             },
-            dismissButton = { TextButton(onClick = { details = false; onChoose() }) { Text("Change file") } },
+            dismissButton = { TextButton(onClick = { details = false; onChoose() }) { Text("Sync settings") } },
             confirmButton = { TextButton(onClick = { details = false }) { Text("Close") } },
         )
     }
+}
+
+@Composable
+private fun LibrarySettingsDialog(initial: LibrarySettings?, onSave: (LibrarySettings) -> Unit, onClose: () -> Unit) {
+    var address by rememberSaveable { mutableStateOf(initial?.server.orEmpty()) }
+    var phone by rememberSaveable { mutableStateOf(initial?.phone.orEmpty()) }
+    var error by rememberSaveable { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Media Library sync") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(address, { address = it }, label = { Text("Server URL") }, singleLine = true)
+                OutlinedTextField(phone, { phone = it }, label = { Text("Phone name") },
+                    placeholder = { Text("a13") }, singleLine = true)
+                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                try {
+                    onSave(LibrarySettings.validate(address, phone))
+                } catch (failure: Exception) {
+                    error = failure.localizedMessage ?: "Could not configure library sync."
+                }
+            }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
+    )
 }
 
 private fun playbackTime(instant: java.time.Instant): String =

@@ -1,20 +1,17 @@
 package io.github.esp32home.nfcreader
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.util.AtomicFile
 import java.io.File
-import java.io.IOException
+import java.nio.file.Files
 import java.time.Instant
-import java.util.zip.ZipInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
 internal data class PlaybackSource(val title: String, val audio: File, val artwork: File?)
@@ -22,7 +19,6 @@ internal data class PlaybackSource(val title: String, val audio: File, val artwo
 internal class PlaybackSync private constructor(private val app: Context) {
     companion object {
         private var instance: PlaybackSync? = null
-        private const val READ = Intent.FLAG_GRANT_READ_URI_PERMISSION
 
         @Synchronized
         fun get(context: Context): PlaybackSync =
@@ -36,104 +32,97 @@ internal class PlaybackSync private constructor(private val app: Context) {
         val message: String = "",
     )
 
+    private data class Local(val revision: PlaybackRevision, val files: File)
+
     private val prefs = app.getSharedPreferences("playback_sync", Context.MODE_PRIVATE)
-    private val directory = File(app.filesDir, "drive-playback")
-    private val media = File(directory, "media")
-    private val activeFile = AtomicFile(File(directory, "active.json"))
+    private val mirror = File(app.filesDir, "media-library")
+    private val activeFile = AtomicFile(File(app.filesDir, "playback-state/active.json"))
+    private val legacy = File(app.filesDir, "drive-playback")
     private val lock = Mutex()
+    @Volatile
+    private var applied = loadCached() ?: loadLegacy()
     private val current = MutableStateFlow(State(
-        active = loadCached(),
-        connected = source() != null,
+        active = applied?.revision,
+        connected = LibrarySettings.read(app) != null,
         lastCheck = prefs.getLong("last_check", 0).takeIf { it > 0 }?.let(Instant::ofEpochMilli),
     ))
     val state = current.asStateFlow()
 
-    private fun source(): Uri? = prefs.getString("source", null)?.let(Uri::parse)
-
-    fun track(uid: String): PlaybackSource? = state.value.active?.clip(uid)?.let { clip ->
-        PlaybackSource(clip.label, File(media, clip.audio.filename),
-            clip.artwork?.let { File(media, it.filename) })
-    }
-
-    suspend fun connect(uri: Uri) = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val old = source()
-            try {
-                app.contentResolver.takePersistableUriPermission(uri, READ)
-                check(prefs.edit().putString("source", uri.toString()).commit())
-                if (old != null && old != uri) {
-                    runCatching { app.contentResolver.releasePersistableUriPermission(old, READ) }
-                }
-                current.value = current.value.copy(connected = true)
-                checkDocument(uri)
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-                current.value = current.value.copy(message = when (error) {
-                    is SecurityException -> "Drive did not grant ongoing read access. Choose the file again."
-                    else -> error.localizedMessage ?: "The Drive document could not be connected."
-                })
-            }
-        }
+    fun track(uid: String): PlaybackSource? {
+        val local = applied ?: return null
+        val clip = local.revision.clip(uid) ?: return null
+        return PlaybackSource(clip.label, File(local.files, clip.audio.filename),
+            clip.artwork?.let { File(local.files, it.filename) })
     }
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
         lock.withLock {
-            source()?.let { checkDocument(it) }
-        }
-    }
-
-    private fun checkDocument(uri: Uri) {
-        val checkedAt = Instant.now()
-        val previous = current.value.active
-        try {
-            val input = app.contentResolver.openInputStream(uri)
-                ?: throw IOException("Could not read the selected Drive document.")
-            val next = ZipInputStream(input.buffered()).use { zip ->
-                val revision = PlaybackRevision.read(zip)
-                if (previous?.hash != revision.hash || !revision.isCached(media)) {
-                    if (!media.isDirectory && !media.mkdirs()) throw IOException("Could not create the audio cache.")
-                    revision.cacheAssets(zip, media)
+            val settings = LibrarySettings.read(app)
+            current.value = current.value.copy(connected = settings != null)
+            if (settings == null) return@withLock
+            val checkedAt = Instant.now()
+            try {
+                val manifest = settings.request("manifest", read = PlaybackManifest::read)
+                val previous = applied
+                if (previous == null || previous.revision.hash != manifest.revision ||
+                    !containsFiles(previous.files, manifest)) {
+                    install(settings, manifest, previous)
                 }
-                revision
+                current.value = State(applied?.revision, connected = true, lastCheck = checkedAt)
+                prefs.edit().putLong("last_check", checkedAt.toEpochMilli()).apply()
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                current.value = current.value.copy(lastCheck = checkedAt,
+                    message = error.localizedMessage ?: "The library revision could not be applied.")
             }
-            val changed = previous?.hash != next.hash || previous.publishedAt != next.publishedAt
-            if (changed) saveActive(next)
-            current.value = current.value.copy(active = if (changed) next else previous,
-                lastCheck = checkedAt, message = "")
-            prefs.edit().putLong("last_check", checkedAt.toEpochMilli()).apply()
-            // Keep artwork and audio for the last revision through the next swap.
-            if (changed) pruneMedia(next, previous)
-        } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            current.value = current.value.copy(
-                lastCheck = checkedAt,
-                message = if (error is SecurityException)
-                    "Drive read access expired. Choose the playback file again."
-                    else error.localizedMessage ?: "The Drive revision could not be applied.",
-            )
         }
     }
 
-    private fun loadCached(): PlaybackRevision? = runCatching {
+    private fun install(settings: LibrarySettings, manifest: PlaybackManifest, previous: Local?) {
+        Files.createDirectories(mirror.toPath())
+        val folder = Files.createTempDirectory(mirror.toPath(), "${manifest.revision.take(12)}-").toFile()
+        try {
+            manifest.download(settings, previous?.files, folder)
+            val revision = PlaybackRevision.readFiles(manifest, folder)
+            val record = JSONObject().put("folder", folder.name).put("manifest", manifest.toJson())
+            Files.createDirectories(activeFile.baseFile.toPath().parent)
+            val output = activeFile.startWrite()
+            try {
+                output.write(record.toString().toByteArray(Charsets.UTF_8))
+                activeFile.finishWrite(output)
+            } catch (error: Exception) {
+                activeFile.failWrite(output)
+                throw error
+            }
+            applied = Local(revision, folder)
+        } finally {
+            if (applied?.files != folder) folder.deleteRecursively()
+        }
+        // A clip from the preceding revision may still be playing.
+        mirror.listFiles()?.filter { it != folder && it != previous?.files }?.forEach { it.deleteRecursively() }
+        if (previous?.files != File(legacy, "media")) legacy.deleteRecursively()
+    }
+
+    private fun loadCached(): Local? = runCatching {
         val record = JSONObject(activeFile.readFully().toString(Charsets.UTF_8))
-        PlaybackRevision.decode(record.getString("index"), record.getString("document"))
-            .takeIf { it.isCached(media) }
+        val directory = File(mirror, record.getString("folder")).canonicalFile
+        require(directory.parentFile == mirror.canonicalFile)
+        val manifest = PlaybackManifest.read(record.getJSONObject("manifest").toString().byteInputStream())
+        require(containsFiles(directory, manifest))
+        Local(PlaybackRevision.readFiles(manifest, directory), directory)
     }.getOrNull()
 
-    private fun saveActive(revision: PlaybackRevision) {
-        val record = JSONObject().put("index", revision.index).put("document", revision.document)
-        val output = activeFile.startWrite()
-        try {
-            output.write(record.toString().toByteArray(Charsets.UTF_8))
-            activeFile.finishWrite(output)
-        } catch (error: Exception) {
-            activeFile.failWrite(output)
-            throw error
-        }
-    }
+    private fun loadLegacy(): Local? = runCatching {
+        val record = JSONObject(AtomicFile(File(legacy, "active.json")).readFully().toString(Charsets.UTF_8))
+        val revision = PlaybackRevision.decode(record.getString("index"), record.getString("document"))
+        val media = File(legacy, "media")
+        require(revision.isCached(media))
+        Local(revision, media)
+    }.getOrNull()
 
-    private fun pruneMedia(active: PlaybackRevision, previous: PlaybackRevision?) {
-        val retained = active.cachedNames + previous?.cachedNames.orEmpty()
-        media.listFiles()?.filter { it.name !in retained }?.forEach { it.delete() }
-    }
+    private fun containsFiles(directory: File, manifest: PlaybackManifest): Boolean =
+        manifest.files.values.all { asset ->
+            val file = File(directory, asset.entry)
+            file.isFile && file.length() == asset.size
+        }
 }

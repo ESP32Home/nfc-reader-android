@@ -1,56 +1,89 @@
 package io.github.esp32home.nfcreader
 
 import androidx.test.platform.app.InstrumentationRegistry
-import org.junit.Assert.*
-import org.junit.Test
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
-import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
-import java.util.zip.ZipOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.time.Instant
+import kotlin.concurrent.thread
+import org.junit.Assert.*
+import org.junit.Test
 
 class PlaybackRevisionTest {
-    @Test fun validatesTheRevisionAndAudioBeforeUsingTheAssignment() {
-        val audio = byteArrayOf(1, 2, 3, 4)
-        val digest = sha256(audio)
-        val name = "media/$digest.wav"
-        val artwork = byteArrayOf(5, 6, 7, 8)
-        val artworkHash = sha256(artwork)
-        val artworkName = "artwork/$artworkHash.png"
-        val body = """{"assignments_sha256":"$digest","clips":{"frog":{"artwork":{"bytes":4,"entry":"$artworkName","sha256":"$artworkHash"},"bytes":4,"entry":"$name","label":"Frog","sha256":"$digest"}},"tags":{"0012ABCD":{"clip_id":"frog","label":"Sticker One"},"00123456":{"clip_id":""}}}"""
-        val hash = sha256(body.toByteArray())
-        val header = """{"schema_version":1,"revision":"$hash","published_at":"2026-12-06T12:00:00Z"}"""
-        fun archive(audioBytes: ByteArray, artworkBytes: ByteArray = artwork) = ZipInputStream(ByteArrayOutputStream().apply {
-            ZipOutputStream(this).use { zip ->
-                for ((path, bytes) in listOf("index.json" to header.toByteArray(),
-                    "revision.json" to body.toByteArray(), name to audioBytes, artworkName to artworkBytes)) {
-                    zip.putNextEntry(ZipEntry(path))
-                    zip.write(bytes)
-                    zip.closeEntry()
+    private val catalog = """{"schema_version":1,"clips":{"frog":{
+        "label":"Frog","path":"audio/effects/frog.wav","cover_path":"audio/effects/frog.png"}}}""".toByteArray()
+    private val tags = """{"schema_version":1,"tags":{"0012ABCD":{"clip_id":"frog","label":"Sticker One"}}}""".toByteArray()
+    private val audio = byteArrayOf(1, 2, 3, 4)
+    private val artwork = byteArrayOf(5, 6, 7, 8)
+
+    @Test fun reusesVerifiedFilesAndKeepsPreviousFilesAfterFailedDownload() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "playback-test-").toFile()
+        val files = mapOf("catalog.json" to catalog, "tag-metadata.json" to tags,
+            "audio/effects/frog.wav" to audio, "audio/effects/frog.png" to artwork)
+        val current = File(directory, "current")
+        val staging = File(directory, "staging")
+        try {
+            for ((path, bytes) in files) {
+                val file = File(current, path)
+                file.parentFile?.mkdirs()
+                file.writeBytes(bytes)
+            }
+            val manifest = manifest(files)
+            val parsed = PlaybackManifest.read(manifest.toJson().toString().byteInputStream())
+            // Port 1 has no sync service. This staging run must reuse every file.
+            parsed.download(LibrarySettings("http://127.0.0.1:1", "test"), current, staging)
+            val revision = PlaybackRevision.readFiles(parsed, staging)
+            assertEquals("Frog", revision.clip("0012ABCD")?.label)
+            assertEquals("Sticker One", revision.tagLabel("0012ABCD"))
+            assertNull(revision.clip("00123456"))
+            assertArrayEquals(audio, File(staging, "audio/effects/frog.wav").readBytes())
+            assertArrayEquals(artwork, File(staging, "audio/effects/frog.png").readBytes())
+
+            val changed = manifest(files + ("audio/effects/frog.wav" to byteArrayOf(9, 9, 9, 9)))
+            withOneResponse(audio) { server ->
+                assertThrows(IOException::class.java) {
+                    changed.download(server, current, File(directory, "failed"))
                 }
             }
-        }.toByteArray().inputStream())
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val directory = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "playback-test-").toFile()
-        try {
-            archive(audio).use { zip ->
-                val revision = PlaybackRevision.read(zip)
-                assertEquals(hash, revision.hash)
-                assertEquals("Frog", revision.clip("0012ABCD")?.label)
-                assertEquals("Sticker One", revision.tagLabel("0012ABCD"))
-                assertNull(revision.clip("00123456"))
-                revision.cacheAssets(zip, directory)
-                assertArrayEquals(audio, File(directory, "$digest.wav").readBytes())
-            }
-            assertArrayEquals(artwork, File(directory, "$artworkHash.png").readBytes())
-            archive(audio, byteArrayOf(4, 3, 2, 1)).use { zip ->
-                val revision = PlaybackRevision.read(zip)
-                assertThrows(IOException::class.java) { revision.cacheAssets(zip, directory) }
-                assertArrayEquals(artwork, File(directory, "$artworkHash.png").readBytes())
-            }
+            assertArrayEquals(audio, File(current, "audio/effects/frog.wav").readBytes())
         } finally {
             directory.deleteRecursively()
+        }
+    }
+
+    @Test fun rejectsTraversalInManifest() {
+        val invalid = manifest(mapOf("catalog.json" to catalog, "tag-metadata.json" to tags,
+            "audio/../outside.wav" to audio))
+        assertThrows(IllegalArgumentException::class.java) {
+            PlaybackManifest.read(invalid.toJson().toString().byteInputStream())
+        }
+    }
+
+    private fun manifest(files: Map<String, ByteArray>): PlaybackManifest = PlaybackManifest(
+        "1".repeat(64), Instant.parse("2026-12-06T12:00:00Z"),
+        files.mapValues { (path, bytes) -> PlaybackAsset(path, sha256(bytes), bytes.size.toLong()) },
+    )
+
+    private fun withOneResponse(payload: ByteArray, test: (LibrarySettings) -> Unit) {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 5_000
+            val worker = thread(isDaemon = true) {
+                listener.accept().use { peer ->
+                    peer.soTimeout = 5_000
+                    val reader = peer.getInputStream().bufferedReader()
+                    while (!reader.readLine().isNullOrEmpty()) { }
+                    peer.getOutputStream().apply {
+                        write("HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                        write(payload)
+                        flush()
+                    }
+                }
+            }
+            test(LibrarySettings("http://127.0.0.1:${listener.localPort}", "test"))
+            worker.join(5_000)
         }
     }
 }

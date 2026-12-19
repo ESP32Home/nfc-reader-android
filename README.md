@@ -18,15 +18,15 @@ $adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 
 For reader testing, the phone hosts and powers the reader over USB. On Android 11 or newer, pair Studio over Wi-Fi to keep debugging while the reader occupies the port. Otherwise deploy over USB first, then swap the cable. Verify host support by opening the actual reader and receiving a tag. [Wireless debugging](https://developer.android.com/tools/adb) · [USB host](https://developer.android.com/develop/connectivity/usb/host)
 
-## Scan and play a Drive sound
+## Scan and play a Media Library sound
 
-Open NFC Reader and connect the Manta over USB, or enable Bluetooth in the app on the `esp32c3_ble` firmware. Assign clips in the Audio Context workbench. In NFC Reader use **Choose Drive playback file** once and select `audio-sounds-app/sync/manta/playback.zip` in Drive. Compare the displayed revision and UTC publication time to the workbench's Tags page.
+Open NFC Reader and connect the Manta over USB, or enable Bluetooth in the app on the `esp32c3_ble` firmware. Assign clips in the Audio Context workbench. In NFC Reader tap **Set up sync** and enter the Media Library base URL and a short phone name such as `a13`. The current LAN deployment uses `http://10.0.0.91:4322`. HTTPS and private IPv4 HTTP are supported. Compare the displayed revision and UTC publication time to the workbench's Tags page.
 
 Sync checks while the screen is open and the reader uses the last fully checked revision for offline playback. Lift and re-tap a tag to start its assigned clip.
 
 ### Scanned tags
 
-Tap **Tags** to view all recorded UIDs and their current local sound assignments. Tap **Export tag list** and choose a destination in the system file picker. If the Google Drive provider is available in the picker, choose `audio-sounds-app/sync/manta/` or create the folders there. The filename identifies this installation. The export can also be saved locally and uploaded through the Drive app. To automate future exports, tap **Connect Drive file** from the Tags dialog, choose the Drive destination, and save the proposed filename once. The app updates that file after new scans. Refresh the workbench after Drive has synced it to the PC.
+Tap **Tags** to view recorded UIDs and their current sound assignments. The phone writes scans to its local register and uploads a snapshot for its configured phone name through the Media Library server. While offline, scans remain in the register for the next upload. The optional **Export tag list** action saves a separate diagnostic snapshot through the system picker.
 
 ## Development
 
